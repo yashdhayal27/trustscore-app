@@ -1,0 +1,279 @@
+// Trust Scoring Platform - Database Schema
+// SQLite version (local file, no server, no network needed)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// USER MODEL
+// ============================================
+
+enum UserRole {
+  CUSTOMER
+  SHOPKEEPER
+  ADMIN
+}
+
+model User {
+  id            String      @id @default(cuid())
+  email         String      @unique
+  emailHash     String?
+  phone         String?
+  phoneHash     String?
+  name          String?
+  passwordHash  String?
+  role          UserRole    @default(CUSTOMER)
+  isVerified    Boolean     @default(false)
+  otpCode       String?
+  otpExpiresAt  DateTime?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  
+  // Relations
+  shop          Shop?
+  bills         Bill[]
+  reviews       Review[]
+  alerts        Alert[]
+}
+
+// ============================================
+// SHOP MODEL
+// ============================================
+
+enum ShopCategory {
+  GROCERY
+  RESTAURANT
+  PHARMACY
+  ELECTRONICS
+  CLOTHING
+  SERVICE
+  OTHER
+}
+
+model Shop {
+  id              String        @id @default(cuid())
+  name            String
+  description     String?
+  category        ShopCategory  @default(OTHER)
+  address         String
+  city            String
+  pincode         String
+  latitude        Float?
+  longitude       Float?
+  phone           String
+  email           String?
+  registrationNo  String        @unique
+  gstNumber       String?
+  ownerId         String        @unique
+  isActive        Boolean       @default(true)
+  isVerified      Boolean       @default(false)
+  logoUrl         String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  
+  // Relations
+  owner           User          @relation(fields: [ownerId], references: [id])
+  bills           Bill[]
+  reviews         Review[]
+  trustScores     TrustScore[]
+  alerts          Alert[]
+}
+
+// ============================================
+// BILL / TRANSACTION MODEL
+// ============================================
+
+enum BillStatus {
+  PENDING         // Created by shopkeeper, waiting for customer
+  VERIFIED        // Customer verified the bill
+  REJECTED        // Customer rejected the bill
+  USED            // Review submitted
+}
+
+model Bill {
+  id                String      @id @default(cuid())
+  billNumber        String
+  shopId            String
+  
+  // Customer info (can be registered user or walk-in customer)
+  customerId        String?   // null for walk-in customers
+  customerName      String?                     // for walk-in customers
+  customerPhone     String?                     // for linking purchases
+  customerPhoneHash String?
+  customerEmail     String?                     // for linking purchases
+  customerEmailHash String?
+  
+  // Bill details
+  billDate          DateTime
+  totalAmount       Float
+  items             String?     // JSON string of purchased items
+  
+  // Generated bill
+  generatedBillUrl  String?     // URL to generated bill image/PDF
+  
+  // Customer uploaded verification
+  imageUrl          String?     // Customer uploaded bill image
+  ocrData           String?     // OCR extracted data
+  
+  // Status tracking
+  status            BillStatus  @default(PENDING)
+  rejectionReason   String?
+  verifiedAt        DateTime?
+  isEdited          Boolean     @default(false)  // Track if shopkeeper edited
+
+  // --- v2: verification trust layer ---
+  verificationMethod String?    // QR_SIGNED | OCR_UPLOAD | CONFIRMED
+  signature          String?    // Ed25519 signature (base64url) of the canonical bill payload
+  imageHash          String?    // 64-bit perceptual hash (hex) of uploaded bill image
+  fraudScore         Float      @default(0)   // 0 (clean) .. 1 (very suspicious)
+  fraudFlags         String?    // JSON array of fraud / plausibility flags
+  reminderSentAt     DateTime?  // review-reminder email timestamp
+  
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  
+  // Relations
+  shop              Shop        @relation(fields: [shopId], references: [id])
+  customer          User?       @relation(fields: [customerId], references: [id])
+  review            Review?
+  
+  @@unique([billNumber, shopId])
+}
+
+// ============================================
+// REVIEW MODEL
+// ============================================
+
+enum SentimentLabel {
+  POSITIVE
+  NEUTRAL
+  NEGATIVE
+}
+
+model Review {
+  id                String          @id @default(cuid())
+  billId            String          @unique
+  shopId            String
+  customerId        String?  // Can be null for walk-in customers
+  priceRating       Int             @default(5)
+  qualityRating     Int             @default(5)
+  behaviorRating    Int             @default(5)
+  serviceRating     Int             @default(5)
+  reviewText        String
+  sentimentScore    Float           @default(0)
+  sentimentLabel    SentimentLabel  @default(NEUTRAL)
+  aspects           String?
+  isComplaint       Boolean         @default(false)
+  complaintStatus   String?
+  complaintResponse String?
+
+  // --- v2: credibility, integrity and triage ---
+  credibilityWeight Float           @default(1)
+  verificationMethod String?
+  mismatchFlag      Boolean         @default(false)  // rating and text disagree
+  suspicious        Boolean         @default(false)  // burst / near-duplicate text
+  complaintCategory String?
+  urgency           String?         // LOW | MEDIUM | HIGH
+  suggestedReply    String?
+
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  
+  // Relations
+  bill              Bill            @relation(fields: [billId], references: [id])
+  shop              Shop            @relation(fields: [shopId], references: [id])
+  customer          User?           @relation(fields: [customerId], references: [id])
+}
+
+// ============================================
+// TRUST SCORE MODEL
+// ============================================
+
+model TrustScore {
+  id              String    @id @default(cuid())
+  shopId          String
+  score           Float     @default(50)
+  totalReviews    Int       @default(0)
+  positiveCount   Int       @default(0)
+  neutralCount    Int       @default(0)
+  negativeCount   Int       @default(0)
+  weightedScore   Float     @default(50)
+  trend           String    @default("stable")
+
+  // --- v2: Bayesian engine outputs ---
+  confidence      Float     @default(0)     // 0..1
+  lowerBound      Float?                    // 90% credible interval
+  upperBound      Float?
+  rankScore       Float?                    // conservative score used for ranking
+  aspectScores    String?                   // JSON {price, quality, behavior, service}
+  badges          String?                   // JSON string[]
+  qrVerifiedShare Float?                    // share of reviews backed by signed QR bills
+
+  calculatedAt    DateTime  @default(now())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  
+  // Relations
+  shop            Shop      @relation(fields: [shopId], references: [id])
+}
+
+// ============================================
+// ALERT MODEL
+// ============================================
+
+enum AlertType {
+  NEGATIVE_REVIEW
+  LOW_TRUST_SCORE
+  COMPLAINT_PENDING
+  WEEKLY_REPORT
+}
+
+enum AlertStatus {
+  PENDING
+  READ
+  RESOLVED
+}
+
+model Alert {
+  id          String      @id @default(cuid())
+  shopId      String
+  userId      String
+  type        AlertType
+  title       String
+  message     String
+  reviewId    String?
+  status      AlertStatus @default(PENDING)
+  createdAt   DateTime    @default(now())
+  readAt      DateTime?
+  
+  // Relations
+  shop        Shop        @relation(fields: [shopId], references: [id])
+  user        User        @relation(fields: [userId], references: [id])
+}
+
+// ============================================
+// WEEKLY REPORT MODEL
+// ============================================
+
+model WeeklyReport {
+  id              String    @id @default(cuid())
+  shopId          String
+  weekStart       DateTime
+  weekEnd         DateTime
+  newReviews      Int       @default(0)
+  avgSentiment    Float     @default(0)
+  trustScoreStart Float
+  trustScoreEnd   Float
+  complaints      Int       @default(0)
+  resolved        Int       @default(0)
+  summary         String?
+  createdAt       DateTime  @default(now())
+  
+  @@unique([shopId, weekStart])
+}
